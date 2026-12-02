@@ -10,11 +10,14 @@ use App\Services\Audit\AuditLogger;
 use App\Services\External\CheckoutStatus;
 use App\Services\External\EmployeeIdentityService;
 use App\Services\External\ExternalApiService;
+use App\Services\External\LeaveEntry;
 use App\Services\External\RegistrationOutcome;
 use App\Services\Leave\ConfirmedOperationRecorder;
+use App\Services\Leave\LeaveHistoryService;
 use App\Services\Leave\LeaveLimitService;
 use App\Services\Leave\LeaveTicketService;
 use App\Services\Location\PremiseLocationService;
+use Carbon\Carbon;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Log;
@@ -40,6 +43,7 @@ class QrScanService
         private ConfirmedOperationRecorder $recorder,
         private AuditLogger $audit,
         private PremiseLocationService $locations,
+        private LeaveHistoryService $history,
     ) {}
 
     /**
@@ -190,9 +194,6 @@ class QrScanService
             );
         }
 
-        // Se lee antes de cerrar la salida: la respuesta muestra a qué hora salió
-        // y cuánto tiempo estuvo fuera.
-        $leftAt = $this->records->openLeaveTime($user->user_id);
         $premiseName = $this->premises->findNameById($premiseId) ?? '';
 
         try {
@@ -241,16 +242,15 @@ class QrScanService
             );
         }
 
+        // Las horas de salida y retorno y el tiempo fuera que se muestran salen
+        // solo de Comteco: ni la base local ni el reloj del servidor.
+        [$leftAt, $returnedAt] = $this->comtecoTimes($user, $status, $registered);
+
         // Cierra el registro local (usado para mostrar el motivo de la
         // última salida en el resumen del usuario).
         // Solo se cierra la última salida abierta; las anteriores sin retorno se ignoran.
-        // La hora de retorno es la que registró el sistema externo, no la del servidor.
-        $returnedAt = ExternalApiService::registeredAt($registered);
-        if ($returnedAt === null) {
-            Log::warning('El servicio externo no devolvió la fecha del retorno; se usa la hora del servidor.', [
-                'user_id' => $user->user_id,
-            ]);
-        }
+        // Si Comteco no dio la hora de retorno, el cierre local usa la hora del
+        // servidor, pero esa hora no se muestra ni se usa para calcular nada.
 
         // Comteco ya aceptó el retorno: si falla la escritura local se reintenta
         // y, si sigue fallando, queda en la bitácora (nunca se reenvía a Comteco).
@@ -279,8 +279,46 @@ class QrScanService
             'status' => 0,
             'action' => 'showHome',
             'message' => 'Bienvenido de regreso, su retorno ha sido registrado correctamente',
+            // Null si Comteco no informó la hora: no se inventa una.
             'left_at' => $leftAt?->toIso8601String(),
-            'returned_at' => ($returnedAt ?? now())->toIso8601String(),
+            'returned_at' => $returnedAt?->toIso8601String(),
+            'seconds_away' => LeaveEntry::secondsBetween($leftAt, $returnedAt),
         ];
+    }
+
+    /**
+     * Hora de salida y de retorno de la solicitud que se acaba de cerrar,
+     * según Comteco: primero la respuesta del registro (`data[0]` trae ambas),
+     * luego la consulta diaria (salida) y el historial (`listOutputByItem`)
+     * por el identificador de la solicitud. Null en lo que Comteco no informe.
+     *
+     * @return array{0: ?Carbon, 1: ?Carbon} [salida, retorno]
+     */
+    private function comtecoTimes(User $user, CheckoutStatus $status, Response $registered): array
+    {
+        $entry = LeaveEntry::fromRegistration($registered, $status->requestId());
+        $leftAt = $entry?->leftAt ?? $status->leftAt();
+        $returnedAt = $entry?->returnedAt;
+
+        if ($returnedAt === null) {
+            try {
+                $recorded = $this->history->find($user, (string) $status->requestId());
+            } catch (ApiException) {
+                // El retorno ya quedó registrado en Comteco: no se vuelve a fallar por esto.
+                $recorded = null;
+            }
+
+            $leftAt ??= $recorded?->leftAt;
+            $returnedAt = $recorded?->returnedAt;
+        }
+
+        if ($returnedAt === null) {
+            Log::warning('Comteco no informó la hora del retorno; no se mostrará.', [
+                'user_id' => $user->user_id,
+                'request_id' => $status->requestId(),
+            ]);
+        }
+
+        return [$leftAt, $returnedAt];
     }
 }

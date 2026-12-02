@@ -46,6 +46,7 @@ class ManualEntryTest extends TestCase
             'reasons_url' => 'https://ext.test/reasons',
             'checkout_url' => 'https://ext.test/checkout',
             'register_checkout_url' => 'https://ext.test/register',
+            'leave_history_url' => 'https://ext.test/history',
         ]]);
 
         $employee = Role::create(['name' => Role::EMPLOYEE]);
@@ -70,7 +71,9 @@ class ManualEntryTest extends TestCase
             'carnet' => fn () => Http::response(['error' => 0, 'message' => 'OK', 'data' => ['item' => '2057', 'documento' => '1234567', 'nombre' => 'Juan Pérez']]),
             'employee' => fn () => Http::response(['status' => 0, 'name' => 'Juan Pérez', 'item' => 2057]),
             'checkout' => fn () => Http::response(['error' => -1, 'data' => []]),
-            'register' => fn () => Http::response(['status' => 0, 'fecha_registro' => '2026-03-02 08:15:30']),
+            // Salida: Comteco responde con la solicitud abierta (sin fecha de retorno).
+            'register' => fn () => Http::response(self::registered('2026-03-02 08:15:30', null)),
+            'history' => fn () => Http::response(['error' => 0, 'data' => []]),
         ], $overrides);
 
         $routes = [
@@ -78,6 +81,7 @@ class ManualEntryTest extends TestCase
             'employee' => 'https://ext.test/employee',
             'checkout' => 'https://ext.test/checkout',
             'register' => 'https://ext.test/register',
+            'history' => 'https://ext.test/history',
         ];
 
         Http::fake(function (HttpRequest $request) use ($routes) {
@@ -89,6 +93,23 @@ class ManualEntryTest extends TestCase
 
             return Http::response(['status' => 1]);
         });
+    }
+
+    /** Respuesta real de registerCheckout: la solicitud con sus dos fechas. */
+    private static function registered(string $leftAt, ?string $returnedAt, string $requestId = '77'): array
+    {
+        return [
+            'error' => 0,
+            'message' => 'Ok',
+            'data' => [[
+                'id_solicitud' => $requestId,
+                'nro_item' => '2057',
+                'cod_motivo' => 'T',
+                'predio' => 'PRADO',
+                'fecha_salida' => $leftAt,
+                'fecha_retorno' => $returnedAt,
+            ]],
+        ];
     }
 
     private function asManager()
@@ -175,19 +196,114 @@ class ManualEntryTest extends TestCase
             'user_id' => $person->user_id, 'reason_premise_id' => $this->reasonPremiseId,
             'leave_time' => '2026-03-02 07:00:05', 'return_time' => null,
         ]);
-        $this->fakeExternal(['checkout' => fn () => Http::response([
-            'error' => 0, 'data' => [['id_solicitud' => 77]],
-        ])]);
+        $this->fakeExternal([
+            'checkout' => fn () => Http::response(self::registered('2026-03-02 08:14:30', null)),
+            'register' => fn () => Http::response(self::registered('2026-03-02 08:14:30', '2026-03-02 08:15:30')),
+        ]);
 
+        // Ambas horas y el tiempo fuera son las de Comteco, no la de la base
+        // local (que dice 07:00:05 y daría más de una hora).
         $this->validateEntry()->assertOk()
             ->assertJsonPath('action', 'showHome')
-            // La hora de la salida, para decir cuánto tiempo estuvo fuera.
-            ->assertJsonPath('left_at', '2026-03-02T07:00:05-04:00')
-            ->assertJsonPath('returned_at', '2026-03-02T08:15:30-04:00');
+            ->assertJsonPath('left_at', '2026-03-02T08:14:30-04:00')
+            ->assertJsonPath('returned_at', '2026-03-02T08:15:30-04:00')
+            ->assertJsonPath('seconds_away', 60);
 
         $this->assertSame('2026-03-02 08:15:30', $record->fresh()->return_time);
         Http::assertSent(fn (HttpRequest $r) => $r->url() === 'https://ext.test/register'
             && $r['in_id_solicitud'] == 77 && $r['in_predio'] === 'PRADO');
+    }
+
+    public function test_el_tiempo_fuera_no_depende_del_reloj_del_servidor_ni_de_la_base_local(): void
+    {
+        // El servidor está 40 minutos adelantado respecto a Comteco.
+        $this->travelTo(now()->setDate(2026, 3, 2)->setTime(8, 55, 0));
+        $role = Role::firstWhere('name', Role::EMPLOYEE);
+        $person = User::create(['external_identifier' => 'tok-2057', 'name' => 'Juan Pérez', 'item' => 2057, 'role_id' => $role->role_id]);
+        Record::create([
+            'user_id' => $person->user_id, 'reason_premise_id' => $this->reasonPremiseId,
+            'leave_time' => '2026-03-02 08:10:00', 'return_time' => null,
+        ]);
+        $this->fakeExternal([
+            'checkout' => fn () => Http::response(self::registered('2026-03-02 08:14:30', null)),
+            'register' => fn () => Http::response(self::registered('2026-03-02 08:14:30', '2026-03-02 08:15:30')),
+        ]);
+
+        $this->validateEntry()->assertOk()
+            ->assertJsonPath('left_at', '2026-03-02T08:14:30-04:00')
+            ->assertJsonPath('returned_at', '2026-03-02T08:15:30-04:00')
+            ->assertJsonPath('seconds_away', 60);
+    }
+
+    public function test_si_el_registro_no_trae_la_hora_se_consulta_el_historial_de_comteco(): void
+    {
+        $role = Role::firstWhere('name', Role::EMPLOYEE);
+        $person = User::create(['external_identifier' => 'tok-2057', 'name' => 'Juan Pérez', 'item' => 2057, 'role_id' => $role->role_id]);
+        Record::create([
+            'user_id' => $person->user_id, 'reason_premise_id' => $this->reasonPremiseId,
+            'leave_time' => '2026-03-02 08:14:30', 'return_time' => null,
+        ]);
+        $this->fakeExternal([
+            'checkout' => fn () => Http::response(self::registered('2026-03-02 08:14:30', null)),
+            'register' => fn () => Http::response(['error' => 0, 'message' => 'Ok', 'data' => []]),
+            'history' => fn () => Http::response(['error' => 0, 'data' => [
+                ['ID_SOLICITUD' => '12', 'COD_EMPLEADO' => '2057', 'COD_MOTIVO' => 'T',
+                    'FECHA_SALIDA' => '2026-03-01 09:00:00', 'FECHA_RETORNO' => '2026-03-01 09:05:00', 'PREDIO' => 'PRADO'],
+                ['ID_SOLICITUD' => '77', 'COD_EMPLEADO' => '2057', 'COD_MOTIVO' => 'T',
+                    'FECHA_SALIDA' => '2026-03-02 08:14:30', 'FECHA_RETORNO' => '2026-03-02 08:16:00', 'PREDIO' => 'PRADO'],
+            ]]),
+        ]);
+
+        $this->validateEntry()->assertOk()
+            ->assertJsonPath('left_at', '2026-03-02T08:14:30-04:00')
+            ->assertJsonPath('returned_at', '2026-03-02T08:16:00-04:00')
+            ->assertJsonPath('seconds_away', 90);
+    }
+
+    public function test_si_comteco_no_informa_la_hora_no_se_inventa_ninguna(): void
+    {
+        $role = Role::firstWhere('name', Role::EMPLOYEE);
+        $person = User::create(['external_identifier' => 'tok-2057', 'name' => 'Juan Pérez', 'item' => 2057, 'role_id' => $role->role_id]);
+        $record = Record::create([
+            'user_id' => $person->user_id, 'reason_premise_id' => $this->reasonPremiseId,
+            'leave_time' => '2026-03-02 07:00:05', 'return_time' => null,
+        ]);
+        $this->fakeExternal([
+            'checkout' => fn () => Http::response(['error' => 0, 'data' => [['id_solicitud' => 77]]]),
+            'register' => fn () => Http::response(['error' => 0, 'message' => 'Ok', 'data' => []]),
+            'history' => fn () => Http::response('caído', 503),
+        ]);
+
+        $this->validateEntry()->assertOk()
+            ->assertJsonPath('action', 'showHome')
+            ->assertJsonPath('left_at', null)
+            ->assertJsonPath('returned_at', null)
+            ->assertJsonPath('seconds_away', null);
+
+        // El retorno sí queda cerrado en la base local (solo es un registro interno).
+        $this->assertNotNull($record->fresh()->return_time);
+    }
+
+    public function test_con_varias_solicitudes_en_la_respuesta_se_usa_la_que_se_cerro(): void
+    {
+        $role = Role::firstWhere('name', Role::EMPLOYEE);
+        $person = User::create(['external_identifier' => 'tok-2057', 'name' => 'Juan Pérez', 'item' => 2057, 'role_id' => $role->role_id]);
+        Record::create([
+            'user_id' => $person->user_id, 'reason_premise_id' => $this->reasonPremiseId,
+            'leave_time' => '2026-03-02 08:14:30', 'return_time' => null,
+        ]);
+        $this->fakeExternal([
+            'checkout' => fn () => Http::response(self::registered('2026-03-02 10:00:00', null)),
+            'register' => fn () => Http::response(['error' => 0, 'message' => 'Ok', 'data' => [
+                ['id_solicitud' => '5', 'fecha_salida' => '2026-03-02 07:00:00', 'fecha_retorno' => '2026-03-02 07:30:00'],
+                ['id_solicitud' => '77', 'fecha_salida' => '2026-03-02 10:00:00', 'fecha_retorno' => '2026-03-02 10:02:00'],
+            ]]),
+        ]);
+
+        $this->validateEntry()->assertOk()
+            ->assertJsonPath('left_at', '2026-03-02T10:00:00-04:00')
+            ->assertJsonPath('returned_at', '2026-03-02T10:02:00-04:00')
+            ->assertJsonPath('seconds_away', 120);
     }
 
     public function test_confirmar_registra_la_salida_con_el_motivo_elegido(): void

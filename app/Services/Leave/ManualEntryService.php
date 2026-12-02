@@ -83,11 +83,11 @@ class ManualEntryService
     /**
      * Confirma la salida con el motivo elegido, usando el comprobante de `validate`.
      *
-     * @return Carbon Hora en que quedó registrada la salida.
+     * @return ?Carbon Hora de la salida según Comteco; null si no la informó.
      *
      * @throws ApiException
      */
-    public function confirm(User $manager, string $item, string $leaveTicket, string $reasonName): Carbon
+    public function confirm(User $manager, string $item, string $leaveTicket, string $reasonName): ?Carbon
     {
         $premiseId = $this->premiseIdOf($manager);
         $person = $this->users->findByItem((int) $item);

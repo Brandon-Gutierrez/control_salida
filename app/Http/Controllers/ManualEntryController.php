@@ -35,7 +35,7 @@ class ManualEntryController extends Controller
         return response()->json([
             'status' => 0,
             'message' => 'Salida temporal registrada correctamente',
-            'left_at' => $leftAt->toIso8601String(),
+            'left_at' => $leftAt?->toIso8601String(),
         ]);
     }
 }

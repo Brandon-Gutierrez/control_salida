@@ -11,6 +11,7 @@ use App\Repositories\RecordRepository;
 use App\Services\Audit\AuditLogger;
 use App\Services\External\EmployeeIdentityService;
 use App\Services\External\ExternalApiService;
+use App\Services\External\LeaveEntry;
 use App\Services\External\RegistrationOutcome;
 use App\Services\Location\PremiseLocationService;
 use Carbon\Carbon;
@@ -35,6 +36,7 @@ class LeaveRegistrationService
         private ConfirmedOperationRecorder $recorder,
         private AuditLogger $audit,
         private PremiseLocationService $locations,
+        private LeaveHistoryService $history,
     ) {}
 
     /**
@@ -42,11 +44,11 @@ class LeaveRegistrationService
      * @param  array{latitude: float, longitude: float, accuracy_m: float}|null  $location  Prueba de ubicación ya validada,
      *                                                                                      que debe corresponder al predio del comprobante. Solo es
      *                                                                                      null en el ingreso manual (lo opera el responsable en el predio).
-     * @return Carbon Hora de la salida (la de Comteco o, si no la devolvió, la del servidor).
+     * @return ?Carbon Hora de la salida según Comteco; null si no la informó (no se inventa una).
      *
      * @throws ApiException si alguna regla o servicio impide registrar la salida.
      */
-    public function register(User $user, string $leaveTicket, string $premiseName, string $reasonName, ?array $location): Carbon
+    public function register(User $user, string $leaveTicket, string $premiseName, string $reasonName, ?array $location): ?Carbon
     {
         if ($leaveTicket === '') {
             throw ApiException::failure(
@@ -72,11 +74,11 @@ class LeaveRegistrationService
 
         $registered = $this->registerInExternalApi($user, $reasonName, $premiseName);
 
-        // La hora de salida es la que registró el sistema externo, no la del
-        // servidor, para que ambas bases coincidan.
-        $leftAt = ExternalApiService::registeredAt($registered);
+        // La hora de salida es la que registró Comteco (`data[0].fecha_salida`),
+        // no la del servidor, para que ambas bases coincidan.
+        $leftAt = $this->comtecoLeftAt($user, $registered);
         if ($leftAt === null) {
-            Log::warning('El servicio externo no devolvió la fecha de la salida; se usa la hora del servidor.', [
+            Log::warning('Comteco no informó la hora de la salida; el registro local usa la del servidor y no se muestra.', [
                 'user_id' => $user->user_id,
             ]);
         }
@@ -97,7 +99,26 @@ class LeaveRegistrationService
 
         $this->tickets->discard($user, $leaveTicket);
 
-        return $leftAt ?? now();
+        return $leftAt;
+    }
+
+    /**
+     * Hora de salida que dio Comteco: la de la respuesta del registro o, si no
+     * la trae, la de su historial para la salida abierta más reciente.
+     */
+    private function comtecoLeftAt(User $user, Response $registered): ?Carbon
+    {
+        $leftAt = LeaveEntry::fromRegistration($registered)?->leftAt;
+        if ($leftAt !== null) {
+            return $leftAt;
+        }
+
+        try {
+            return $this->history->latestOpen($user)?->leftAt;
+        } catch (ApiException) {
+            // La salida ya quedó registrada en Comteco: no se vuelve a fallar por esto.
+            return null;
+        }
     }
 
     /** El predio elegido debe ser el del QR escaneado y el motivo debe estar habilitado en él. */

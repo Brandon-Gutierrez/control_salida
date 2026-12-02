@@ -82,6 +82,8 @@ class LeaveFlowTest extends TestCase
             'checkout' => fn () => Http::response(['error' => -1, 'data' => []]),
             'register' => fn () => Http::response(['status' => 0]),
             'reasons' => fn () => Http::response(['data' => null]),
+            // Historial de Comteco (listOutputByItem): sin salidas por defecto.
+            'history' => fn () => Http::response(['error' => 0, 'data' => []]),
         ], $overrides);
 
         $routes = [
@@ -89,6 +91,7 @@ class LeaveFlowTest extends TestCase
             'checkout' => env('API_GETCHECKOUT'),
             'register' => env('API_REGISTERCHECKOUT'),
             'reasons' => env('API_GETREASONS'),
+            'history' => config('services.external_api.leave_history_url'),
         ];
 
         Http::fake(function (HttpRequest $request) use ($routes) {
@@ -564,9 +567,14 @@ class LeaveFlowTest extends TestCase
     {
         $this->ticketIs($this->ticketFor($this->premise));
         Redis::shouldReceive('del')->once()->with('leave-ticket:ticket-1');
+        // Respuesta real de Comteco al salir: fecha_retorno todavía es null.
         $this->fakeExternal(['register' => fn () => Http::response([
             'error' => 0,
-            'data' => [['id_solicitud' => 99, 'fecha_registro' => '2026-03-02 08:15:30']],
+            'message' => 'Ok',
+            'data' => [[
+                'id_solicitud' => '99', 'nro_item' => '2', 'cod_motivo' => 'T', 'predio' => 'PRADO',
+                'fecha_salida' => '2026-03-02 08:15:30', 'fecha_retorno' => null,
+            ]],
         ])]);
 
         $this->confirm()->assertOk();
@@ -581,10 +589,14 @@ class LeaveFlowTest extends TestCase
     {
         $this->qrIsValidFor($this->premise);
         $record = $this->openLeave($this->premise);
+        // Respuesta real de Comteco al volver: trae las dos fechas de la solicitud.
         $this->fakeExternal($this->onLeaveCheckout() + ['register' => fn () => Http::response([
             'error' => 0,
-            'fecha' => '2026-03-02',
-            'hora' => '09:45:10',
+            'message' => 'Ok',
+            'data' => [[
+                'id_solicitud' => '77', 'nro_item' => '2', 'cod_motivo' => 'T', 'predio' => 'PRADO',
+                'fecha_salida' => '2026-03-02 09:40:00', 'fecha_retorno' => '2026-03-02 09:45:10',
+            ]],
         ])]);
 
         $this->scan()->assertOk();
@@ -684,6 +696,17 @@ class LeaveFlowTest extends TestCase
             ->assertJsonPath('role', 'EMPLOYEE')
             ->assertJsonStructure(['photo_url', 'job_title', 'area', 'stats' => ['day', 'week', 'month']])
             ->assertJsonMissingPath('token');
+    }
+
+    public function test_estado_de_salida_sin_historial_de_comteco_se_muestra_sin_cifras(): void
+    {
+        $this->fakeExternal(['history' => fn () => Http::response('caído', 503)]);
+
+        $this->signIn($this->employee, ClientPlatform::MOBILE)
+            ->getJson('/api/me/leave-status')
+            ->assertOk()
+            ->assertJsonPath('isLeave', false)
+            ->assertJsonPath('stats', []);
     }
 
     public function test_estado_de_salida_con_salida_activa_incluye_motivo_y_fecha(): void

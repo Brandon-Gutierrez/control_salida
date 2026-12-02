@@ -8,6 +8,7 @@ use App\Repositories\RecordRepository;
 use App\Services\External\CheckoutStatus;
 use App\Services\External\EmployeeProfileService;
 use App\Services\External\ExternalApiService;
+use Illuminate\Support\Facades\Log;
 
 /** Datos de la persona y si está fuera en este momento, para la pantalla principal de la app móvil. */
 class LeaveStatusService
@@ -63,7 +64,7 @@ class LeaveStatusService
         ];
     }
 
-    /** Rol, foto y cargo (sistema externo) y estadísticas de salidas (base local). */
+    /** Rol, foto y cargo (sistema externo) y estadísticas de salidas (historial de Comteco). */
     public function profileExtras(User $user): array
     {
         $profile = $this->profiles->forUser($user);
@@ -73,8 +74,28 @@ class LeaveStatusService
             'photo_url' => $profile['photo_url'],
             'job_title' => $profile['job_title'],
             'area' => $profile['area'],
-            'stats' => $this->stats->forUser($user),
+            'stats' => $this->statsOrNone($user),
         ];
+    }
+
+    /**
+     * Las estadísticas salen del historial de Comteco; si no responde, la
+     * pantalla principal se muestra igual, sin cifras (nunca con otras inventadas).
+     *
+     * @return array<string, mixed>
+     */
+    private function statsOrNone(User $user): array
+    {
+        try {
+            return $this->stats->forUser($user);
+        } catch (ApiException $exception) {
+            Log::warning('No se pudieron calcular las estadísticas: el historial de Comteco no respondió.', [
+                'user_id' => $user->user_id,
+                'code' => $exception->errorCode(),
+            ]);
+
+            return [];
+        }
     }
 
     private function externalError(): ApiException
